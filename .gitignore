@@ -1,0 +1,33 @@
+# === SECRETS — KRITIK ===
+secrets.h
+*-secrets.h
+.env
+
+# === Arduino IDE build artifacts ===
+*.o
+*.hex
+*.elf
+*.bin
+*.eep
+*.lst
+*.lss
+*.sym
+*.map
+build/
+.build/
+
+# === IDE files ===
+.vscode/
+.vs/
+.idea/
+*.code-workspace
+
+# === Backups ===
+*.bak
+*~
+backup/
+
+# === OS files ===
+.DS_Store
+Thumbs.db
+desktop.ini
