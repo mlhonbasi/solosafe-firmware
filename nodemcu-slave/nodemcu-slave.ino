@@ -16,22 +16,42 @@ const char* DEVICE_EMAIL  = SECRET_DEVICE_EMAIL;
 const char* DEVICE_PASS   = SECRET_DEVICE_PASS;
 const char* DEVICE_ID     = SECRET_DEVICE_ID;
 
-const unsigned long HEARTBEAT_INTERVAL_MS = 30000UL; // 30 sn
+const unsigned long HEARTBEAT_INTERVAL_MS = 30000UL;  // 30 sn
 // ================================
 
-SoftwareSerial arduinoHat(12, 13); // RX=D6, TX=D7
+// ============ OFFLINE ALARM KUYRUĞU ============
+struct QueuedAlarm {
+  float intensity;
+  unsigned long timestamp;  // millis() ani
+  bool used;                // slot dolu mu
+};
+
+const uint8_t QUEUE_CAPACITY = 10;
+QueuedAlarm alarmQueue[QUEUE_CAPACITY];
+uint8_t queueHead = 0;           // bir sonraki yazilacak slot
+uint8_t queueCount = 0;          // kuyrukta kac alarm var
+
+const unsigned long QUEUE_FLUSH_INTERVAL_MS = 10000UL;  // 10sn'de bir kuyruk kontrol
+unsigned long lastQueueFlushMs = 0;
+// ================================================
+
+SoftwareSerial arduinoHat(12, 13); // RX=D6(GPIO12), TX=D7(GPIO13)
 
 String jwtToken = "";
-String deviceGuid = "";    // GET /api/devices ile boot'ta dolduruluyor
+String deviceGuid = "";
 bool wifiOk = false;
 unsigned long lastHeartbeatMs = 0;
 
-// ---------- Yardimci: URL kur ----------
+// ------------------------------------------------
+// Yardimci: URL kur
+// ------------------------------------------------
 String buildUrl(const String& path) {
   return "http://" + String(API_HOST) + ":" + String(API_PORT) + path;
 }
 
-// ---------- WiFi ----------
+// ------------------------------------------------
+// WiFi
+// ------------------------------------------------
 void connectWiFi() {
   Serial.print("[WiFi] Baglaniyor: "); Serial.println(WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -53,7 +73,9 @@ void connectWiFi() {
   }
 }
 
-// ---------- Login ----------
+// ------------------------------------------------
+// Login
+// ------------------------------------------------
 bool login() {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[LOGIN] WiFi yok");
@@ -98,8 +120,9 @@ bool login() {
   return true;
 }
 
-// ---------- Cihaz GUID'ini Bul ----------
-// GET /api/devices -> DeviceDto[] icinde deviceIdentifier eslesen kaydin id'sini al
+// ------------------------------------------------
+// Cihaz GUID Bul
+// ------------------------------------------------
 bool fetchDeviceGuid() {
   if (jwtToken.length() == 0) {
     Serial.println("[GUID] Token yok");
@@ -132,7 +155,6 @@ bool fetchDeviceGuid() {
     return false;
   }
 
-  // 5 cihaz ~ 2KB. Filtre kullanarak sadece istedigimiz alanlari al
   StaticJsonDocument<128> filter;
   filter[0]["id"] = true;
   filter[0]["deviceIdentifier"] = true;
@@ -159,9 +181,11 @@ bool fetchDeviceGuid() {
   return false;
 }
 
-// ---------- Alarm Gonder ----------
-bool sendAlarm(float shakeIntensity, bool retry = true) {
-  if (WiFi.status() != WL_CONNECTED) { Serial.println("[ALARM] WiFi yok"); return false; }
+// ------------------------------------------------
+// Alarm Gonder (Dogrudan — kuyruk kullanmaz)
+// ------------------------------------------------
+bool sendAlarmDirect(float shakeIntensity, bool retry = true) {
+  if (WiFi.status() != WL_CONNECTED) return false;
   if (jwtToken.length() == 0 && !login()) return false;
 
   WiFiClient client;
@@ -184,7 +208,7 @@ bool sendAlarm(float shakeIntensity, bool retry = true) {
 
   if (code == 401 && retry) {
     jwtToken = "";
-    if (login()) return sendAlarm(shakeIntensity, false);
+    if (login()) return sendAlarmDirect(shakeIntensity, false);
     return false;
   }
 
@@ -196,7 +220,75 @@ bool sendAlarm(float shakeIntensity, bool retry = true) {
   return false;
 }
 
-// ---------- Heartbeat Gonder ----------
+// ------------------------------------------------
+// Alarm Gonder (Kuyruklu — basarisizsa kuyruga atar)
+// ------------------------------------------------
+bool sendAlarm(float shakeIntensity) {
+  if (sendAlarmDirect(shakeIntensity)) {
+    return true;
+  }
+  // Gonderilemedi — kuyruga ekle
+  Serial.println("[ALARM] Gonderilemedi, kuyruga ekleniyor...");
+  enqueueAlarm(shakeIntensity);
+  return false;
+}
+
+// ------------------------------------------------
+// Kuyruk Islemleri
+// ------------------------------------------------
+void enqueueAlarm(float intensity) {
+  alarmQueue[queueHead].intensity = intensity;
+  alarmQueue[queueHead].timestamp = millis();
+  alarmQueue[queueHead].used = true;
+  queueHead = (queueHead + 1) % QUEUE_CAPACITY;
+  if (queueCount < QUEUE_CAPACITY) {
+    queueCount++;
+  }
+  // queueCount == CAPACITY ise en eski overwrite edildi (ring buffer)
+  Serial.printf("[QUEUE] Kuyruga eklendi (kuyrukta: %d/%d)\n", queueCount, QUEUE_CAPACITY);
+}
+
+void flushAlarmQueue() {
+  if (queueCount == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (jwtToken.length() == 0 && !login()) return;
+
+  Serial.printf("[QUEUE] Kuyruk bosaltiliyor (%d alarm)...\n", queueCount);
+
+  // En eski slotu bul: ring buffer math
+  uint8_t readIdx = (queueHead + QUEUE_CAPACITY - queueCount) % QUEUE_CAPACITY;
+
+  uint8_t sent = 0;
+
+  while (queueCount > 0) {
+    if (alarmQueue[readIdx].used) {
+      Serial.printf("[QUEUE] Gonderiliyor [%d] intensity=%.2f\n",
+                    readIdx, alarmQueue[readIdx].intensity);
+
+      if (sendAlarmDirect(alarmQueue[readIdx].intensity)) {
+        alarmQueue[readIdx].used = false;
+        queueCount--;
+        sent++;
+      } else {
+        // API hala ulasilamaz — kalan alarmlari birak, sonra tekrar dene
+        Serial.printf("[QUEUE] Gonderilemedi, %d alarm kuyrukta kaldi\n", queueCount);
+        break;
+      }
+    } else {
+      queueCount--;
+    }
+    readIdx = (readIdx + 1) % QUEUE_CAPACITY;
+    delay(500);  // API'yi flood etme
+  }
+
+  if (sent > 0) {
+    Serial.printf("[QUEUE] %d alarm basariyla gonderildi\n", sent);
+  }
+}
+
+// ------------------------------------------------
+// Heartbeat
+// ------------------------------------------------
 bool sendHeartbeat(bool retry = true) {
   if (WiFi.status() != WL_CONNECTED) { Serial.println("[HB] WiFi yok"); return false; }
   if (jwtToken.length() == 0 && !login()) return false;
@@ -212,7 +304,6 @@ bool sendHeartbeat(bool retry = true) {
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", "Bearer " + jwtToken);
 
-  // Simdilik sahte degerler. Sonra MPU/HM11/batarya'dan gerceklesecek.
   StaticJsonDocument<128> req;
   req["batteryLevel"]     = 100;
   req["isPhoneConnected"] = false;
@@ -240,14 +331,20 @@ bool sendHeartbeat(bool retry = true) {
   return false;
 }
 
-// ---------- Arduino'dan Gelen Mesajlari Isle ----------
+// ------------------------------------------------
+// Arduino Mesaj Isleme
+// ------------------------------------------------
 void handleArduinoMessage(const String& msg) {
   Serial.println("[ARDUINO->]: " + msg);
 
   if (msg.startsWith("ALARM:")) {
     float intensity = msg.substring(6).toFloat();
     bool ok = sendAlarm(intensity);
-    arduinoHat.println(ok ? "API:OK" : "API:FAIL");
+    if (ok) {
+      arduinoHat.println("API:OK");
+    } else {
+      arduinoHat.println("API:QUEUED:" + String(queueCount));
+    }
   } else if (msg == "PING") {
     arduinoHat.println("PONG");
   } else {
@@ -255,7 +352,9 @@ void handleArduinoMessage(const String& msg) {
   }
 }
 
-// ---------- Setup / Loop ----------
+// ------------------------------------------------
+// Setup
+// ------------------------------------------------
 void setup() {
   Serial.begin(115200);
   delay(500);
@@ -263,8 +362,13 @@ void setup() {
 
   arduinoHat.begin(9600);
   delay(200);
-  // Boot sirasinda gelen cop byte'lari yut (Arduino taraf flush)
+  // Boot sirasinda gelen cop byte'lari yut
   while (arduinoHat.available()) arduinoHat.read();
+
+  // Kuyrugu sifirla
+  for (uint8_t i = 0; i < QUEUE_CAPACITY; i++) {
+    alarmQueue[i].used = false;
+  }
 
   arduinoHat.println("NodeMCU CANLI!");
 
@@ -275,13 +379,16 @@ void setup() {
     }
   }
 
-  // Ilk heartbeat'i hemen at, sonra periyodik
+  // Ilk heartbeat
   if (wifiOk && deviceGuid.length() > 0) {
     sendHeartbeat();
     lastHeartbeatMs = millis();
   }
 }
 
+// ------------------------------------------------
+// Loop
+// ------------------------------------------------
 void loop() {
   unsigned long now = millis();
 
@@ -294,10 +401,16 @@ void loop() {
     }
   }
 
-  // Periyodik heartbeat
+  // Periyodik heartbeat (30sn)
   if (wifiOk && (now - lastHeartbeatMs) >= HEARTBEAT_INTERVAL_MS) {
     sendHeartbeat();
     lastHeartbeatMs = now;
+  }
+
+  // Kuyruk bosaltma (10sn'de bir — WiFi varsa ve kuyrukta alarm varsa)
+  if (wifiOk && queueCount > 0 && (now - lastQueueFlushMs) >= QUEUE_FLUSH_INTERVAL_MS) {
+    flushAlarmQueue();
+    lastQueueFlushMs = now;
   }
 
   // Arduino'dan veri al
