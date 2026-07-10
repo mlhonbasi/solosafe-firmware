@@ -19,6 +19,17 @@ const uint32_t QUEUE_FLUSH_INTERVAL_MS    = 10000UL;
 const uint32_t WIFI_RECONNECT_INTERVAL_MS = 5000UL;
 const uint32_t WIFI_CONNECT_TIMEOUT_MS    = 20000UL;
 
+// ============ WIFI STATE ============
+enum WifiState {
+    WIFI_NONE,         // henuz baslatilmadi
+    WIFI_CONNECTING,   // WiFi.begin() cagrildi, sonuc bekleniyor
+    WIFI_CONNECTED,    // bagli
+    WIFI_RETRY_WAIT    // basarisiz, retry interval bekleniyor
+};
+WifiState wifiState = WIFI_NONE;
+uint32_t wifiConnectStartedAt = 0;
+// ================================
+
 // I2C pinleri (ESP32-C3 SuperMini board silkscreen)
 #define SDA_PIN 6
 #define SCL_PIN 7
@@ -59,6 +70,7 @@ String  deviceGuid  = "";
 bool    wifiOk      = false;
 bool    provisioned = false;
 uint8_t batteryLevel = 100;
+bool wifiManuallyDisabled = false;
 
 uint32_t lastHeartbeatMs   = 0;
 uint32_t lastQueueFlushMs  = 0;
@@ -207,17 +219,23 @@ bool mpuReadAccel(float& ax, float& ay, float& az) {
 // ------------------------------------------------
 void updateBleAdvertisement(uint16_t major, uint8_t flags, uint8_t battery) {
     uint16_t minor = (uint16_t(flags) << 8) | battery;
-    uint8_t payload[4] = {
-        uint8_t((major >> 8) & 0xFF),
-        uint8_t(major & 0xFF),
-        uint8_t((minor >> 8) & 0xFF),
-        uint8_t(minor & 0xFF)
-    };
+    
+    size_t idLen = strlen(DEVICE_ID);
+    size_t totalLen = 4 + idLen;
+
+    uint8_t payload[totalLen];
+
+    payload[0] = uint8_t((major >> 8) & 0xFF);
+    payload[1] = uint8_t(major & 0xFF);
+    payload[2] = uint8_t((minor >> 8) & 0xFF);
+    payload[3] = uint8_t(minor & 0xFF);
+
+    memcpy(&payload[4], DEVICE_ID, idLen);
 
     NimBLEAdvertisementData advData;
     advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
     advData.setCompleteServices(solosafeUuid);
-    advData.setServiceData(solosafeUuid, payload, sizeof(payload));
+    advData.setServiceData(solosafeUuid, payload, totalLen);
 
     NimBLEAdvertisementData scanResp;
     scanResp.setName("SoloSafe");
@@ -238,23 +256,62 @@ void initBle() {
 // ------------------------------------------------
 // WiFi
 // ------------------------------------------------
-void connectWiFi() {
+// ------------------------------------------------
+// WiFi — non-blocking state machine
+// ------------------------------------------------
+void startWifiConnect() {
     Serial.printf("[WiFi] Baglaniyor: %s\n", WIFI_SSID);
     WiFi.mode(WIFI_STA);
+    WiFi.disconnect();   // eski oturum kalintilarini temizle
+    delay(50);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    wifiState = WIFI_CONNECTING;
+    wifiConnectStartedAt = millis();
+}
 
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
-        delay(500);
-        Serial.print(".");
-    }
+void tickWifi() {
+    if (!provisioned) return;
+     if (wifiManuallyDisabled) return; 
+    uint32_t now = millis();
 
-    if (WiFi.status() == WL_CONNECTED) {
-        wifiOk = true;
-        Serial.printf("\n[WiFi] OK, IP: %s\n", WiFi.localIP().toString().c_str());
-    } else {
-        wifiOk = false;
-        Serial.println("\n[WiFi] BASARISIZ");
+    switch (wifiState) {
+        case WIFI_NONE:
+            startWifiConnect();
+            break;
+
+        case WIFI_CONNECTING: {
+            static uint32_t lastDot = 0;
+            if (now - lastDot >= 500) { Serial.print("."); lastDot = now; }
+
+            if (WiFi.status() == WL_CONNECTED) {
+                wifiOk = true;
+                wifiState = WIFI_CONNECTED;
+                lastHeartbeatMs = now - HEARTBEAT_INTERVAL_MS;  // ilk HB hemen tetiklenir
+                Serial.printf("\n[WiFi] OK, IP: %s\n",
+                              WiFi.localIP().toString().c_str());
+            } else if (now - wifiConnectStartedAt >= WIFI_CONNECT_TIMEOUT_MS) {
+                wifiOk = false;
+                wifiState = WIFI_RETRY_WAIT;
+                lastWifiAttemptMs = now;
+                Serial.println("\n[WiFi] BASARISIZ, 5sn sonra yeniden");
+            }
+            break;
+        }
+
+        case WIFI_CONNECTED:
+            if (WiFi.status() != WL_CONNECTED) {
+                wifiOk = false;
+                wifiState = WIFI_RETRY_WAIT;
+                lastWifiAttemptMs = now;
+                Serial.println("[WiFi] Koptu, 5sn sonra yeniden");
+            }
+            break;
+
+        case WIFI_RETRY_WAIT:
+            if (now - lastWifiAttemptMs >= WIFI_RECONNECT_INTERVAL_MS) {
+                startWifiConnect();
+            }
+            break;
     }
 }
 
@@ -485,7 +542,20 @@ void handleSerialCommands() {
         ESP.restart();
     } else if (line == "STATUS") {
         printStatus();
-    } else {
+    }
+     else if (line == "DISCONNECT") {
+    WiFi.disconnect(true, false);       // SSID config'i koru, sadece bagi kes
+    wifiOk = false;
+    wifiState = WIFI_NONE;
+    wifiManuallyDisabled = true;
+    Serial.println("[WiFi] Manuel olarak koparildi. RECONNECT ile geri ac.");
+
+    } else if (line == "RECONNECT") {
+        wifiManuallyDisabled = false;
+        wifiState = WIFI_NONE;              // tickWifi bir sonraki iterasyonda baglanmayi tetikler
+        Serial.println("[WiFi] Manuel reconnect tetiklendi..."); 
+    }
+    else {
         Serial.println("[CMD] Bilinmeyen: " + line);
         Serial.println("Komutlar: PROVISION:<jwt-token>  |  WIPE  |  STATUS");
     }
@@ -536,13 +606,6 @@ void setup() {
                   NimBLEDevice::getAddress().toString().c_str());
 
     // WiFi (sadece provisioned ise)
-    if (provisioned) {
-        connectWiFi();
-        if (wifiOk && deviceGuid.length() > 0) {
-            sendHeartbeat();
-            lastHeartbeatMs = millis();
-        }
-    }
 
     Serial.println("Komutlar: PROVISION:<token>  |  WIPE  |  STATUS");
     Serial.println("=====================================\n");
@@ -565,16 +628,7 @@ void loop() {
         }
     }
 
-    // 2. WiFi reconnect (sadece provisioned ise)
-    if (provisioned && WiFi.status() != WL_CONNECTED &&
-        now - lastWifiAttemptMs >= WIFI_RECONNECT_INTERVAL_MS) {
-        lastWifiAttemptMs = now;
-        if (wifiOk) {
-            Serial.println("[WiFi] Koptu, yeniden baglaniyor");
-            wifiOk = false;
-        }
-        connectWiFi();
-    }
+    tickWifi();
 
     // 3. Heartbeat @ 30sn
     if (provisioned && wifiOk && deviceGuid.length() > 0 &&
