@@ -32,19 +32,18 @@ SoloSafe üç ayrı repoda geliştiriliyor:
 
 | Repo | Görev | Durum |
 |---|---|---|
-| **solosafe-firmware** (bu repo) | Sarsıntı algılama, BLE yayını, backend'e alarm/heartbeat | ESP32-C3 üzerinde çalışıyor |
-| [`solosafe-backend`](https://github.com/mlhonbasi/solosafe-backend) | ASP.NET Core API (Clean Architecture + CQRS/MediatR) — kimlik doğrulama, cihaz kaydı/provisioning/heartbeat, alarm kaydı, SignalR ile gerçek zamanlı bildirim | Auth/Devices/Alarms uçları ve SignalR çalışıyor; konum bazlı "yakındaki cihazlar" sorgusu henüz yok |
-| [`solosafe-mobile`](https://github.com/mlhonbasi/solosafe-mobile) | Expo/React Native — cihaz sahibi, arama-kurtarma ve teknik ekip için rol bazlı ekranlar; bu firmware'in BLE yayınını okuyan tarama ekranı | Auth/cihaz/alarm akışları çalışıyor |
+| **solosafe-firmware** (bu repo) | Sarsıntı algılama, BLE yayını, backend'e alarm/heartbeat | ESP32-C3 SuperMini üzerinde çalışıyor |
+| [`solosafe-backend`](https://github.com/mlhonbasi/solosafe-backend) | ASP.NET Core API (Clean Architecture + CQRS/MediatR) — kimlik doğrulama, cihaz kaydı/provisioning/heartbeat, alarm kaydı, konum bazlı "yakındaki cihazlar" sorgusu, SignalR ile gerçek zamanlı bildirim | Auth/Devices/Alarms uçları, `GET /api/devices/nearby` (SearchAndRescue rolüyle) ve SignalR çalışıyor |
+| [`solosafe-mobile`](https://github.com/mlhonbasi/solosafe-mobile) | Expo/React Native — cihaz sahibi, arama-kurtarma ve teknik ekip için rol bazlı ekranlar | Auth/cihaz/alarm akışları ve SAR'ın BLE tarama + sahip eşleştirme ekranı (bu firmware'in `0xFFC1` yayınını okuyan) çalışıyor |
 
 Sistemde üç kullanıcı rolü var: **DeviceOwner** (cihaz sahibi),
-**SearchAndRescue** (arama-kurtarma ekibi) ve **TechnicalTeam**. Hedeflenen
-tam akış: arama-kurtarma ekibi sahaya gitmeden önce bölgedeki kayıtlı
-cihazları (sahip/adres/erişim notuyla) indirir; sahada ağ koptuğunda bu
-firmware'in yaydığı BLE paketini telefonla dinleyip cihaz kimliğini
-önceden indirdiği kayıtla eşleştirerek kimin nerede olduğunu tespit eder.
-Bu eşleştirmeyi besleyecek backend sorgusu (konuma göre yakındaki cihazlar)
-henüz geliştirilmedi; bu firmware'in üstüne düşen kısım — cihaz kimliğini
-BLE yayınına gömmek — zaten uygulandı (bkz. aşağıdaki BLE Yayın Formatı).
+**SearchAndRescue** (arama-kurtarma ekibi) ve **TechnicalTeam**. Uçtan uca
+akış: arama-kurtarma ekibi sahaya gitmeden önce `GET /api/devices/nearby`
+ile bölgedeki kayıtlı cihazları (sahip/adres/erişim notuyla) indirir; sahada
+ağ koptuğunda bu firmware'in yaydığı BLE paketini mobil uygulama dinleyip
+cihaz kimliğini önceden indirdiği kayıtla eşleştirerek kimin nerede
+olduğunu gösterir. Bu firmware'in üstüne düşen kısım — cihaz kimliğini BLE
+yayınına gömmek — bkz. aşağıdaki BLE Yayın Formatı.
 
 ## İçindekiler
 
@@ -178,6 +177,6 @@ referans amacıyla saklanıyor, aktif geliştirme görmüyor.
 
 Bu firmware'in kapsamındaki her şey çalışır durumda: provisioning, sarsıntı
 algılama, cihaz kimlikli BLE yayını, backend'e heartbeat/alarm ve offline
-kuyruk. Ekosistemin geri kalanında SAR "yakındaki cihazlar" akışı (backend
-sorgusu + mobile eşleştirme ekranı) henüz tamamlanmadı — bkz.
+kuyruk. Ekosistemdeki uçtan uca SAR akışı (backend'in `nearby` sorgusu +
+mobile'ın BLE eşleştirme ekranı) da ayrıca tamamlandı — bkz.
 [Ekosistemdeki Yeri](#ekosistemdeki-yeri).
